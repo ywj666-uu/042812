@@ -1,4 +1,5 @@
 import os
+import time
 import numpy as np
 from PIL import Image, ImageEnhance, ImageFilter
 from typing import Tuple, Optional, Dict, Any, List
@@ -62,6 +63,25 @@ except ImportError as e:
     print(f"  ⚠  多模态模块加载受限: {e}")
     MULTIMODAL_AVAILABLE = False
 
+# 视频扩散模块（可选依赖PyTorch）
+VIDEO_DIFFUSION_AVAILABLE = False
+VideoDiffusionInference = None
+VideoGenerationResult = None
+VideoGenerationPipeline = None
+
+try:
+    from video_diffusion import (
+        VideoDiffusionInference,
+        VideoGenerationResult,
+        VideoGenerationPipeline,
+        TORCH_AVAILABLE as DIFFUSION_TORCH_AVAILABLE
+    )
+    VIDEO_DIFFUSION_AVAILABLE = True
+    print("  ✓ 视频扩散模块已加载")
+except ImportError as e:
+    print(f"  ⚠  视频扩散模块加载受限: {e}")
+    VIDEO_DIFFUSION_AVAILABLE = False
+
 
 class DreamReconstructor:
     """梦境重构器 - 负责将涂鸦转换为逼真风景"""
@@ -123,6 +143,21 @@ class DreamReconstructor:
         # 缓存的音频特征
         self._cached_audio_features = None
         
+        # ========== 视频扩散组件（新） ==========
+        self.video_diffusion: Optional[VideoDiffusionInference] = None
+        self.use_diffusion = False
+        
+        if VideoDiffusionInference is not None:
+            try:
+                # 初始化视频扩散推理引擎
+                self.video_diffusion = VideoDiffusionInference(
+                    use_diffusion=DIFFUSION_TORCH_AVAILABLE
+                )
+                self.use_diffusion = VIDEO_DIFFUSION_AVAILABLE
+                print("    ✓ 视频扩散推理引擎已初始化")
+            except Exception as e:
+                print(f"    ⚠  视频扩散引擎初始化失败: {e}")
+        
         # 初始化
         if self.use_deep_learning:
             self._init_deep_learning_engine(checkpoint_path)
@@ -131,6 +166,7 @@ class DreamReconstructor:
         print(f"  - 模型: {self.model_name}")
         print(f"  - 深度学习模式: {'启用' if self.use_deep_learning else '禁用'}")
         print(f"  - 多模态功能: {'可用' if MULTIMODAL_AVAILABLE else '受限'}")
+        print(f"  - 视频扩散: {'可用' if self.use_diffusion else '受限'}")
     
     def _init_deep_learning_engine(self, checkpoint_path: Optional[str] = None):
         """
@@ -590,7 +626,373 @@ class DreamReconstructor:
         if self.dl_engine is not None:
             info['dl_engine'] = self.dl_engine.get_model_info()
         
+        info['video_diffusion_available'] = self.use_diffusion
+        
         return info
+    
+    # =========================================================================
+    # 视频扩散功能方法（新）
+    # =========================================================================
+    
+    # ========== 6. 时空视频扩散 ==========
+    def generate_video_with_diffusion(self,
+                                       static_image: Image.Image,
+                                       scene_type: str = None,
+                                       motion_type: str = None,
+                                       num_frames: int = 16,
+                                       fps: float = 10.0,
+                                       prompt: str = None,
+                                       style_params: Dict[str, float] = None,
+                                       seed: int = None,
+                                       use_legacy_method: bool = False) -> Dict:
+        """
+        使用时空扩散模型生成视频 - 将静态图像转化为动态视频
+        
+        这是核心方法，支持：
+        1. 时空潜在扩散模型 (Spatio-Temporal Latent Diffusion)
+        2. Diffusion Transformer (DiT) 风格架构
+        3. 模型内在的物理先验知识
+        
+        Args:
+            static_image: 静态图像
+            scene_type: 场景类型（mountain, ocean, forest, sunset, night）
+            motion_type: 运动类型（flowing_water, floating_clouds, waving_trees, rain, snow, fire, breathing, pulsating, dreamy）
+            num_frames: 生成的帧数
+            fps: 帧率
+            prompt: 文本提示词（如"赛博朋克"、"梵高风格"）
+            style_params: 风格参数（saturation, contrast, brightness）
+            seed: 随机种子
+            use_legacy_method: 是否使用旧的动态梦境演化方法
+        
+        Returns:
+            包含视频序列和元数据的字典
+        """
+        # 如果指定使用旧方法，或者视频扩散不可用，使用旧方法
+        if use_legacy_method or not self.use_diffusion or self.video_diffusion is None:
+            # 回退到旧的动态梦境演化方法
+            return self.generate_dynamic_video(
+                static_image=static_image,
+                scene_type=scene_type,
+                motion_type_str=motion_type,
+                num_frames=num_frames,
+                fps=fps,
+                validate_physics=True
+            )
+        
+        try:
+            # 将PIL图像转换为numpy数组
+            image_np = np.array(static_image.convert('RGB'))
+            
+            # 分析图像特征，确定场景类型（如果未指定）
+            if scene_type is None:
+                preprocessed = self.preprocess_image(static_image)
+                features = self._analyze_sketch(preprocessed)
+                scene_type = self._determine_scene_type(features)
+            
+            # 使用视频扩散生成视频
+            generation_start = time.time()
+            
+            result = self.video_diffusion.generate_from_image(
+                image=image_np,
+                num_frames=num_frames,
+                fps=fps,
+                scene_type=scene_type,
+                motion_type=motion_type,
+                prompt=prompt,
+                style_params=style_params,
+                seed=seed
+            )
+            
+            generation_time = time.time() - generation_start
+            
+            # 验证物理一致性
+            physics_valid = None
+            if self.physics_constraint is not None and len(result.frames) >= 2:
+                # 检查前两帧的运动
+                frame1 = Image.fromarray(result.frames[0])
+                frame2 = Image.fromarray(result.frames[1])
+                
+                physics_check = self.physics_constraint.check_motion_validity(
+                    frame1, frame2, scene_type
+                )
+                physics_valid = physics_check.get('valid', True)
+            
+            # 准备返回结果
+            return {
+                'success': True,
+                'video': result,
+                'frames': result.frames,
+                'num_frames': result.num_frames,
+                'fps': result.fps,
+                'height': result.height,
+                'width': result.width,
+                'generation_time': generation_time,
+                'scene_type': scene_type,
+                'motion_type': motion_type,
+                'prompt': prompt,
+                'physics_valid': physics_valid,
+                'method': 'video_diffusion',
+                'model_info': {
+                    'use_diffusion': self.use_diffusion,
+                    'torch_available': TORCH_AVAILABLE if 'TORCH_AVAILABLE' in dir() else False
+                }
+            }
+            
+        except Exception as e:
+            print(f"视频扩散生成失败，尝试旧方法: {e}")
+            # 回退到旧方法
+            return self.generate_dynamic_video(
+                static_image=static_image,
+                scene_type=scene_type,
+                motion_type_str=motion_type,
+                num_frames=num_frames,
+                fps=fps,
+                validate_physics=True
+            )
+    
+    def list_available_motions(self) -> List[Dict[str, Any]]:
+        """
+        列出所有可用的运动类型
+        
+        Returns:
+            运动类型列表，包含详细信息
+        """
+        # 如果视频扩散可用，使用它的列表
+        if self.use_diffusion and self.video_diffusion is not None:
+            try:
+                motions = self.video_diffusion.get_available_motions()
+                result = []
+                for motion in motions:
+                    info = self.video_diffusion.get_motion_info(motion)
+                    result.append({
+                        'motion_type': motion,
+                        'info': info
+                    })
+                return result
+            except Exception:
+                pass
+        
+        # 回退到旧方法
+        if self.dynamic_evolver is not None:
+            return self.dynamic_evolver.list_available_motions()
+        
+        # 返回默认列表
+        return [
+            {'motion_type': 'flowing_water', 'name': '流水', 'description': '水平流动的水效果'},
+            {'motion_type': 'floating_clouds', 'name': '流云', 'description': '缓慢流动的云效果'},
+            {'motion_type': 'waving_trees', 'name': '摇曳树木', 'description': '随风摇曳的树木'},
+            {'motion_type': 'rain', 'name': '雨', 'description': '下雨效果'},
+            {'motion_type': 'snow', 'name': '雪', 'description': '下雪效果'},
+            {'motion_type': 'fire', 'name': '火焰', 'description': '火焰效果'},
+            {'motion_type': 'breathing', 'name': '呼吸', 'description': '呼吸式缩放'},
+            {'motion_type': 'pulsating', 'name': '脉动', 'description': '脉动效果'},
+            {'motion_type': 'dreamy', 'name': '梦幻', 'description': '梦幻效果'},
+        ]
+    
+    def get_motion_info(self, motion_type: str) -> Dict[str, Any]:
+        """
+        获取特定运动类型的详细信息
+        
+        Args:
+            motion_type: 运动类型
+        
+        Returns:
+            运动参数信息
+        """
+        if self.use_diffusion and self.video_diffusion is not None:
+            try:
+                return self.video_diffusion.get_motion_info(motion_type)
+            except Exception:
+                pass
+        
+        # 返回默认信息
+        return {
+            'motion_type': motion_type,
+            'available': True
+        }
+    
+    def save_video_as_gif(self,
+                           video_result: Any,
+                           filepath: str,
+                           duration: int = 100,
+                           loop: int = 0) -> bool:
+        """
+        将视频结果保存为GIF
+        
+        Args:
+            video_result: 视频生成结果（来自 generate_video_with_diffusion）
+            filepath: 输出文件路径
+            duration: 每帧持续时间（毫秒）
+            loop: 循环次数（0表示无限循环）
+        
+        Returns:
+            是否成功
+        """
+        # 检查是否是 VideoGenerationResult
+        if VideoGenerationResult is not None and isinstance(video_result, VideoGenerationResult):
+            return video_result.save_as_gif(filepath, duration, loop)
+        
+        # 检查是否是 VideoSequence（来自旧方法）
+        # 尝试导入并检查
+        try:
+            from multimodal.video_generation import VideoSequence
+            if isinstance(video_result, VideoSequence):
+                video_result.save_as_gif(filepath, duration=duration)
+                return True
+        except ImportError:
+            pass
+        
+        # 检查是否是字典格式
+        if isinstance(video_result, dict):
+            if 'video' in video_result:
+                video = video_result['video']
+                
+                # 检查是否是 VideoGenerationResult
+                if VideoGenerationResult is not None and isinstance(video, VideoGenerationResult):
+                    return video.save_as_gif(filepath, duration, loop)
+                
+                # 检查是否是 VideoSequence
+                try:
+                    from multimodal.video_generation import VideoSequence
+                    if isinstance(video, VideoSequence):
+                        video.save_as_gif(filepath, duration=duration)
+                        return True
+                except ImportError:
+                    pass
+                
+                # 尝试从 VideoSequence 提取帧
+                try:
+                    frames = video.frames if hasattr(video, 'frames') else None
+                    if frames and len(frames) > 0:
+                        # 保存帧
+                        from PIL import Image
+                        
+                        pil_frames = []
+                        for frame in frames:
+                            if isinstance(frame, np.ndarray):
+                                if frame.dtype != np.uint8:
+                                    frame = (np.clip(frame, 0, 255)).astype(np.uint8)
+                                pil_frames.append(Image.fromarray(frame))
+                            elif isinstance(frame, Image.Image):
+                                pil_frames.append(frame)
+                        
+                        if pil_frames:
+                            pil_frames[0].save(
+                                filepath,
+                                save_all=True,
+                                append_images=pil_frames[1:],
+                                duration=duration,
+                                loop=loop
+                            )
+                            return True
+                except Exception:
+                    pass
+            
+            # 尝试从 frames 字段创建
+            if 'frames' in video_result:
+                try:
+                    from PIL import Image
+                    
+                    frames = video_result['frames']
+                    pil_frames = []
+                    for frame in frames:
+                        if isinstance(frame, np.ndarray):
+                            if frame.dtype != np.uint8:
+                                frame = (np.clip(frame, 0, 255)).astype(np.uint8)
+                            pil_frames.append(Image.fromarray(frame))
+                        elif isinstance(frame, Image.Image):
+                            pil_frames.append(frame)
+                    
+                    if pil_frames:
+                        pil_frames[0].save(
+                            filepath,
+                            save_all=True,
+                            append_images=pil_frames[1:],
+                            duration=duration,
+                            loop=loop
+                        )
+                        return True
+                except Exception as e:
+                    print(f"保存GIF失败: {e}")
+                    return False
+        
+        return False
+    
+    def save_video_as_mp4(self,
+                           video_result: Any,
+                           filepath: str,
+                           fps: float = None) -> bool:
+        """
+        将视频结果保存为MP4
+        
+        Args:
+            video_result: 视频生成结果
+            filepath: 输出文件路径
+            fps: 帧率（默认使用视频的fps）
+        
+        Returns:
+            是否成功
+        """
+        if VideoGenerationResult is not None and isinstance(video_result, VideoGenerationResult):
+            return video_result.save_as_mp4(filepath, fps)
+        
+        if isinstance(video_result, dict):
+            if 'video' in video_result:
+                video = video_result['video']
+                if VideoGenerationResult is not None and isinstance(video, VideoGenerationResult):
+                    return video.save_as_mp4(filepath, fps)
+        
+        # 尝试使用OpenCV保存
+        try:
+            import cv2
+            
+            frames = None
+            use_fps = fps or 10.0
+            
+            if isinstance(video_result, dict):
+                if 'frames' in video_result:
+                    frames = video_result['frames']
+                    use_fps = video_result.get('fps', use_fps)
+            
+            if frames is None or len(frames) == 0:
+                return False
+            
+            # 获取第一帧的尺寸
+            first_frame = frames[0]
+            if isinstance(first_frame, np.ndarray):
+                height, width = first_frame.shape[:2]
+            elif isinstance(first_frame, Image.Image):
+                width, height = first_frame.size
+            else:
+                return False
+            
+            # 创建视频写入器
+            fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+            out = cv2.VideoWriter(filepath, fourcc, use_fps, (width, height))
+            
+            for frame in frames:
+                if isinstance(frame, np.ndarray):
+                    # 确保是uint8
+                    if frame.dtype != np.uint8:
+                        frame = (np.clip(frame, 0, 255)).astype(np.uint8)
+                    # 转换为BGR
+                    if len(frame.shape) == 3 and frame.shape[2] == 3:
+                        frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+                    out.write(frame)
+                elif isinstance(frame, Image.Image):
+                    frame_np = np.array(frame.convert('RGB'))
+                    frame_bgr = cv2.cvtColor(frame_np, cv2.COLOR_RGB2BGR)
+                    out.write(frame_bgr)
+            
+            out.release()
+            return True
+            
+        except ImportError:
+            print("OpenCV未安装，无法保存MP4")
+            return False
+        except Exception as e:
+            print(f"保存MP4失败: {e}")
+            return False
     
     # =========================================================================
     # 多模态功能方法
