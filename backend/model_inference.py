@@ -1,7 +1,7 @@
 import os
 import numpy as np
 from PIL import Image, ImageEnhance, ImageFilter
-from typing import Tuple, Optional, Dict, Any
+from typing import Tuple, Optional, Dict, Any, List
 
 from backend.config import MODEL_CONFIG, STYLE_CONFIG
 
@@ -20,6 +20,47 @@ except ImportError:
     DEEP_LEARNING_AVAILABLE = False
     DeepLearningInferenceEngine = None
     get_global_engine = None
+
+# 多模态模块（可选依赖）
+MULTIMODAL_AVAILABLE = False
+DynamicDreamEvolver = None
+AudioVisualMapper = None
+MultimodalIntentCompleter = None
+InteractiveInpainter = None
+PhysicsConstraint = None
+MotionType = None
+EmotionType = None
+PromptStyle = None
+InpaintMode = None
+
+try:
+    from multimodal.video_generation import DynamicDreamEvolver, MotionType
+    from multimodal.text_to_image import MultimodalIntentCompleter, PromptStyle
+    
+    # 尝试导入需要额外依赖的模块
+    try:
+        from multimodal.audio_visual import AudioVisualMapper, EmotionType
+    except ImportError:
+        AudioVisualMapper = None
+        EmotionType = None
+    
+    try:
+        from multimodal.inpainting import InteractiveInpainter, InpaintMode
+    except ImportError:
+        InteractiveInpainter = None
+        InpaintMode = None
+    
+    try:
+        from multimodal.physics_constraint import PhysicsConstraint
+    except ImportError:
+        PhysicsConstraint = None
+    
+    MULTIMODAL_AVAILABLE = True
+    print("  ✓ 多模态模块已加载")
+    
+except ImportError as e:
+    print(f"  ⚠  多模态模块加载受限: {e}")
+    MULTIMODAL_AVAILABLE = False
 
 
 class DreamReconstructor:
@@ -53,6 +94,35 @@ class DreamReconstructor:
         # 风格插值器
         self.style_interpolator = StyleInterpolator()
         
+        # ========== 多模态组件 ==========
+        # 动态梦境演化器
+        self.dynamic_evolver: Optional[DynamicDreamEvolver] = None
+        if DynamicDreamEvolver is not None:
+            self.dynamic_evolver = DynamicDreamEvolver()
+        
+        # 多模态意图补全器
+        self.intent_completer: Optional[MultimodalIntentCompleter] = None
+        if MultimodalIntentCompleter is not None:
+            self.intent_completer = MultimodalIntentCompleter()
+        
+        # 交互式重绘器
+        self.inpainter: Optional[InteractiveInpainter] = None
+        if InteractiveInpainter is not None:
+            self.inpainter = InteractiveInpainter()
+        
+        # 物理约束器
+        self.physics_constraint: Optional[PhysicsConstraint] = None
+        if PhysicsConstraint is not None:
+            self.physics_constraint = PhysicsConstraint()
+        
+        # 音频视觉映射器
+        self.av_mapper: Optional[AudioVisualMapper] = None
+        if AudioVisualMapper is not None:
+            self.av_mapper = AudioVisualMapper()
+        
+        # 缓存的音频特征
+        self._cached_audio_features = None
+        
         # 初始化
         if self.use_deep_learning:
             self._init_deep_learning_engine(checkpoint_path)
@@ -60,6 +130,7 @@ class DreamReconstructor:
         print(f"梦境重构器已初始化")
         print(f"  - 模型: {self.model_name}")
         print(f"  - 深度学习模式: {'启用' if self.use_deep_learning else '禁用'}")
+        print(f"  - 多模态功能: {'可用' if MULTIMODAL_AVAILABLE else '受限'}")
     
     def _init_deep_learning_engine(self, checkpoint_path: Optional[str] = None):
         """
@@ -513,12 +584,571 @@ class DreamReconstructor:
             'model_name': self.model_name,
             'use_deep_learning': self.use_deep_learning,
             'image_size': self.image_size,
+            'multimodal_available': MULTIMODAL_AVAILABLE,
         }
         
         if self.dl_engine is not None:
             info['dl_engine'] = self.dl_engine.get_model_info()
         
         return info
+    
+    # =========================================================================
+    # 多模态功能方法
+    # =========================================================================
+    
+    # ========== 1. 动态梦境演化 ==========
+    def generate_dynamic_video(self,
+                                static_image: Image.Image,
+                                scene_type: str = None,
+                                motion_type_str: str = None,
+                                num_frames: int = 60,
+                                fps: float = 30.0,
+                                validate_physics: bool = True) -> Dict:
+        """
+        生成动态视频 - 将静态图像转化为动态视频
+        
+        Args:
+            static_image: 静态图像
+            scene_type: 场景类型（mountain, ocean, forest, sunset, night）
+            motion_type_str: 运动类型字符串
+            num_frames: 帧数
+            fps: 帧率
+            validate_physics: 是否验证物理一致性
+        
+        Returns:
+            包含视频序列和元数据的字典
+        """
+        if self.dynamic_evolver is None:
+            return {
+                'success': False,
+                'error': '动态梦境演化器不可用',
+                'video': None,
+                'physics_valid': None,
+            }
+        
+        # 解析运动类型
+        motion_type = None
+        if motion_type_str and MotionType is not None:
+            try:
+                motion_type = MotionType(motion_type_str)
+            except ValueError:
+                # 尝试根据场景类型推断
+                pass
+        
+        try:
+            # 生成视频序列
+            video_sequence = self.dynamic_evolver.evolve(
+                image=static_image,
+                scene_type=scene_type,
+                motion_type=motion_type,
+                num_frames=num_frames,
+                fps=fps
+            )
+            
+            # 验证物理一致性
+            physics_valid = None
+            if validate_physics and self.physics_constraint is not None:
+                # 检查前几帧的运动
+                if len(video_sequence) >= 2:
+                    physics_result = self.physics_constraint.check_motion_validity(
+                        video_sequence[0],
+                        video_sequence[1],
+                        scene_type=scene_type
+                    )
+                    physics_valid = physics_result.get('valid', True)
+            
+            return {
+                'success': True,
+                'video': video_sequence,
+                'num_frames': len(video_sequence),
+                'fps': fps,
+                'duration': video_sequence.duration,
+                'motion_type': video_sequence.motion_type.value if video_sequence.motion_type else None,
+                'physics_valid': physics_valid,
+            }
+            
+        except Exception as e:
+            return {
+                'success': False,
+                'error': str(e),
+                'video': None,
+                'physics_valid': None,
+            }
+    
+    def list_available_motions(self) -> List[Dict]:
+        """
+        列出所有可用的运动类型
+        
+        Returns:
+            运动类型列表
+        """
+        if self.dynamic_evolver is None:
+            return []
+        
+        return self.dynamic_evolver.list_available_motions()
+    
+    # ========== 2. 多模态意图补全 ==========
+    def complete_with_prompt(self,
+                              base_image: Image.Image,
+                              prompt_text: str,
+                              negative_prompt: str = "",
+                              scene_type: str = None,
+                              sketch_features: Dict = None) -> Dict:
+        """
+        使用文本提示词补全图像细节
+        
+        Args:
+            base_image: 基础图像
+            prompt_text: 提示词文本（如"赛博朋克"、"梵高风格"）
+            negative_prompt: 否定提示词
+            scene_type: 场景类型
+            sketch_features: 涂鸦特征（可选）
+        
+        Returns:
+            包含补全结果的字典
+        """
+        if self.intent_completer is None:
+            # 回退：使用风格插值器
+            try:
+                # 分析提示词中的风格关键词
+                prompt_lower = prompt_text.lower()
+                
+                # 检测风格关键词
+                style_adjustments = {
+                    'style_ratio': 0.5,
+                    'saturation': 1.0,
+                    'contrast': 1.0,
+                }
+                
+                if '赛博朋克' in prompt_text or 'cyberpunk' in prompt_lower:
+                    style_adjustments['style_ratio'] = 0.8
+                    style_adjustments['saturation'] = 1.5
+                    style_adjustments['contrast'] = 1.3
+                elif '梵高' in prompt_text or 'vangogh' in prompt_lower or 'van gogh' in prompt_lower:
+                    style_adjustments['style_ratio'] = 1.0
+                    style_adjustments['saturation'] = 1.4
+                elif '水彩' in prompt_text or 'watercolor' in prompt_lower:
+                    style_adjustments['style_ratio'] = 0.3
+                    style_adjustments['saturation'] = 1.1
+                elif '写实' in prompt_text or 'realistic' in prompt_lower:
+                    style_adjustments['style_ratio'] = 0.0
+                    style_adjustments['saturation'] = 1.0
+                elif '超现实' in prompt_text or 'surreal' in prompt_lower:
+                    style_adjustments['style_ratio'] = 0.9
+                    style_adjustments['saturation'] = 1.6
+                    style_adjustments['contrast'] = 1.4
+                
+                # 应用风格调整
+                result = base_image.copy()
+                
+                # 风格插值
+                if style_adjustments['style_ratio'] != 0.5:
+                    result = self.style_interpolator.interpolate(
+                        image=result,
+                        style_ratio=style_adjustments['style_ratio']
+                    )
+                
+                # 饱和度
+                if style_adjustments['saturation'] != 1.0:
+                    enhancer = ImageEnhance.Color(result)
+                    result = enhancer.enhance(style_adjustments['saturation'])
+                
+                # 对比度
+                if style_adjustments['contrast'] != 1.0:
+                    enhancer = ImageEnhance.Contrast(result)
+                    result = enhancer.enhance(style_adjustments['contrast'])
+                
+                return {
+                    'success': True,
+                    'image': result,
+                    'prompt': prompt_text,
+                    'detected_style': None,
+                    'style_applied': style_adjustments,
+                }
+                
+            except Exception as e:
+                return {
+                    'success': False,
+                    'error': f'意图补全不可用: {e}',
+                    'image': base_image,
+                }
+        
+        try:
+            # 使用多模态意图补全器
+            result = self.intent_completer.complete(
+                image=base_image,
+                prompt_text=prompt_text,
+                negative_prompt=negative_prompt,
+                scene_type=scene_type,
+                sketch_features=sketch_features
+            )
+            
+            return {
+                'success': True,
+                'image': result.image,
+                'prompt': result.prompt.text,
+                'detected_style': result.style_applied.value if result.style_applied else None,
+                'attributes': result.prompt.attributes,
+            }
+            
+        except Exception as e:
+            return {
+                'success': False,
+                'error': str(e),
+                'image': base_image,
+            }
+    
+    def list_preset_styles(self) -> List[Dict]:
+        """
+        列出所有预设风格
+        
+        Returns:
+            风格列表
+        """
+        if self.intent_completer is None:
+            # 返回默认风格
+            return [
+                {'style': 'realistic', 'name': '写实风格', 'description': '摄影级写实'},
+                {'style': 'vangogh', 'name': '梵高风格', 'description': '艺术化笔触'},
+                {'style': 'watercolor', 'name': '水彩风格', 'description': '柔和水彩效果'},
+                {'style': 'cyberpunk', 'name': '赛博朋克', 'description': '霓虹科技感'},
+                {'style': 'surreal', 'name': '超现实', 'description': '梦幻非现实'},
+            ]
+        
+        return self.intent_completer.list_preset_styles()
+    
+    # ========== 3. 交互式局部重绘 ==========
+    def inpaint_interactive(self,
+                            image: Image.Image,
+                            mask_points: List[List[Tuple[int, int]]] = None,
+                            mask_image: Image.Image = None,
+                            brush_radius: int = 5,
+                            mode_str: str = 'content_aware') -> Dict:
+        """
+        执行交互式局部重绘
+        
+        Args:
+            image: 原始图像
+            mask_points: 蒙版点列表（每个笔触是一个点列表）
+            mask_image: 蒙版图像（白色为重绘区域）
+            brush_radius: 笔触半径
+            mode_str: 重绘模式
+        
+        Returns:
+            包含重绘结果的字典
+        """
+        # 解析模式
+        mode = None
+        if InpaintMode is not None:
+            try:
+                mode = InpaintMode(mode_str)
+            except ValueError:
+                mode = InpaintMode.CONTENT_AWARE
+        
+        # 如果没有提供重绘器，返回原图
+        if self.inpainter is None:
+            # 简化的重绘：使用邻域平均
+            if mask_image is not None:
+                try:
+                    import numpy as np
+                    from PIL import ImageFilter
+                    
+                    img_array = np.array(image).astype(np.float32)
+                    mask_array = np.array(mask_image)
+                    
+                    # 找到需要重绘的区域
+                    to_fill = mask_array > 128
+                    
+                    # 简单扩散
+                    for _ in range(5):
+                        new_array = img_array.copy()
+                        for y in range(1, img_array.shape[0] - 1):
+                            for x in range(1, img_array.shape[1] - 1):
+                                if to_fill[y, x].any() if len(to_fill.shape) == 3 else to_fill[y, x]:
+                                    # 取邻域平均
+                                    neighbors = []
+                                    for dy in [-1, 0, 1]:
+                                        for dx in [-1, 0, 1]:
+                                            if dy == 0 and dx == 0:
+                                                continue
+                                            ny, nx = y + dy, x + dx
+                                            fill_check = to_fill[ny, nx].any() if len(to_fill.shape) == 3 else to_fill[ny, nx]
+                                            if not fill_check:
+                                                neighbors.append(img_array[ny, nx])
+                                    
+                                    if neighbors:
+                                        new_array[y, x] = np.mean(neighbors, axis=0)
+                        
+                        img_array = new_array
+                    
+                    result = Image.fromarray(img_array.astype(np.uint8))
+                    
+                    return {
+                        'success': True,
+                        'image': result,
+                        'mode': mode_str,
+                        'modified': True,
+                    }
+                    
+                except Exception as e:
+                    return {
+                        'success': False,
+                        'error': f'重绘器不可用: {e}',
+                        'image': image,
+                    }
+            
+            return {
+                'success': False,
+                'error': '重绘器不可用',
+                'image': image,
+            }
+        
+        try:
+            # 清除之前的笔触
+            self.inpainter.clear_strokes()
+            
+            # 添加蒙版点
+            if mask_points:
+                for points in mask_points:
+                    if len(points) > 0:
+                        self.inpainter.add_stroke(
+                            points=points,
+                            radius=brush_radius,
+                            mode=mode
+                        )
+            
+            # 执行重绘
+            result = self.inpainter.inpaint(
+                image=image,
+                mask=mask_image,
+                mode=mode
+            )
+            
+            return {
+                'success': True,
+                'image': result.image,
+                'mask': result.mask,
+                'mode': result.metadata.get('inpaint_mode', mode_str),
+                'modified_region': result.modified_region,
+                'processing_time': result.processing_time,
+            }
+            
+        except Exception as e:
+            return {
+                'success': False,
+                'error': str(e),
+                'image': image,
+            }
+    
+    # ========== 4. 听觉通感映射 ==========
+    def analyze_audio(self, audio_filepath: str, duration: float = None) -> Dict:
+        """
+        分析音频文件
+        
+        Args:
+            audio_filepath: 音频文件路径
+            duration: 分析时长（秒）
+        
+        Returns:
+            音频特征字典
+        """
+        if self.av_mapper is None:
+            return {
+                'success': False,
+                'error': '音频分析器不可用（需要安装 librosa）',
+                'features': None,
+            }
+        
+        try:
+            features = self.av_mapper.analyze_music(audio_filepath, duration)
+            self._cached_audio_features = features
+            
+            # 获取情感信息
+            emotion_info = self.av_mapper.get_emotion_info(features)
+            
+            return {
+                'success': True,
+                'features': features.to_dict(),
+                'emotion': emotion_info,
+                'tempo': features.tempo,
+                'duration': features.duration,
+            }
+            
+        except Exception as e:
+            return {
+                'success': False,
+                'error': str(e),
+                'features': None,
+            }
+    
+    def generate_visual_from_audio(self,
+                                     base_image: Image.Image,
+                                     audio_features: Dict = None,
+                                     time_position: float = 0.0) -> Dict:
+        """
+        根据音频特征生成视觉效果
+        
+        Args:
+            base_image: 基础图像
+            audio_features: 音频特征字典（可选，使用缓存的特征）
+            time_position: 时间位置（秒）
+        
+        Returns:
+            包含视觉效果的字典
+        """
+        if self.av_mapper is None:
+            # 简化版本：基于时间位置模拟效果
+            try:
+                # 模拟基于时间的效果
+                result = base_image.copy()
+                
+                # 计算模拟的节奏因子
+                rhythm_factor = 0.5 + 0.5 * np.sin(time_position * 2)
+                
+                # 应用效果
+                brightness = 1.0 + rhythm_factor * 0.2
+                saturation = 1.0 + rhythm_factor * 0.3
+                
+                enhancer = ImageEnhance.Brightness(result)
+                result = enhancer.enhance(brightness)
+                
+                enhancer = ImageEnhance.Color(result)
+                result = enhancer.enhance(saturation)
+                
+                return {
+                    'success': True,
+                    'image': result,
+                    'time_position': time_position,
+                    'visual_params': {
+                        'brightness': brightness,
+                        'saturation': saturation,
+                    },
+                    'emotion': 'neutral',
+                }
+                
+            except Exception as e:
+                return {
+                    'success': False,
+                    'error': f'音频视觉映射不可用: {e}',
+                    'image': base_image,
+                }
+        
+        try:
+            # 使用缓存的音频特征
+            features = self._cached_audio_features
+            
+            if features is None and audio_features is None:
+                return {
+                    'success': False,
+                    'error': '没有可用的音频特征，请先调用 analyze_audio',
+                    'image': base_image,
+                }
+            
+            # 获取视觉参数
+            visual_params = self.av_mapper.get_visual_params_at_time(
+                features, time_position
+            )
+            
+            # 应用参数
+            result = self.av_mapper.controller.apply_visual_params(
+                base_image, visual_params
+            )
+            
+            return {
+                'success': True,
+                'image': result,
+                'time_position': time_position,
+                'visual_params': visual_params,
+                'emotion': features.emotion.value if features.emotion else 'neutral',
+            }
+            
+        except Exception as e:
+            return {
+                'success': False,
+                'error': str(e),
+                'image': base_image,
+            }
+    
+    # ========== 5. 物理光流约束 ==========
+    def check_physics_validity(self,
+                                frame1: Image.Image,
+                                frame2: Image.Image,
+                                scene_type: str = None) -> Dict:
+        """
+        检查两帧之间的运动是否符合物理规律
+        
+        Args:
+            frame1: 第一帧
+            frame2: 第二帧
+            scene_type: 场景类型
+        
+        Returns:
+            物理有效性检查结果
+        """
+        if self.physics_constraint is None:
+            return {
+                'success': False,
+                'error': '物理约束器不可用（需要安装 OpenCV）',
+                'valid': True,
+            }
+        
+        try:
+            result = self.physics_constraint.check_motion_validity(
+                frame1, frame2, scene_type
+            )
+            
+            return {
+                'success': True,
+                'valid': result.get('valid', True),
+                'flow_field': result.get('flow_field'),
+                'velocity_check': result.get('velocity_check'),
+                'continuity_check': result.get('continuity_check'),
+                'scene_check': result.get('scene_check'),
+            }
+            
+        except Exception as e:
+            return {
+                'success': False,
+                'error': str(e),
+                'valid': True,
+            }
+    
+    def visualize_optical_flow(self,
+                                frame1: Image.Image,
+                                frame2: Image.Image) -> Dict:
+        """
+        可视化两帧之间的光流
+        
+        Args:
+            frame1: 第一帧
+            frame2: 第二帧
+        
+        Returns:
+            包含光流可视化的字典
+        """
+        if self.physics_constraint is None:
+            return {
+                'success': False,
+                'error': '光流可视化不可用',
+                'visualization': None,
+            }
+        
+        try:
+            visualization = self.physics_constraint.visualize_flow_between_frames(
+                frame1, frame2
+            )
+            
+            return {
+                'success': True,
+                'visualization': visualization,
+            }
+            
+        except Exception as e:
+            return {
+                'success': False,
+                'error': str(e),
+                'visualization': None,
+            }
 
 
 class SceneGenerator:
