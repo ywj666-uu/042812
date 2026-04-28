@@ -1,30 +1,94 @@
 import os
 import numpy as np
 from PIL import Image, ImageEnhance, ImageFilter
-from typing import Tuple, Optional
+from typing import Tuple, Optional, Dict, Any
 
 from backend.config import MODEL_CONFIG, STYLE_CONFIG
+
+# 风格插值器是独立的，不依赖PyTorch
+from deep_learning.style_interpolator import StyleInterpolator
+
+# 深度学习相关组件需要PyTorch
+try:
+    from deep_learning import (
+        DeepLearningInferenceEngine,
+        get_global_engine,
+        TORCH_AVAILABLE
+    )
+    DEEP_LEARNING_AVAILABLE = TORCH_AVAILABLE
+except ImportError:
+    DEEP_LEARNING_AVAILABLE = False
+    DeepLearningInferenceEngine = None
+    get_global_engine = None
 
 
 class DreamReconstructor:
     """梦境重构器 - 负责将涂鸦转换为逼真风景"""
     
-    def __init__(self, model_name: Optional[str] = None):
+    def __init__(self, 
+                 model_name: Optional[str] = None,
+                 use_deep_learning: bool = True,
+                 checkpoint_path: Optional[str] = None):
         """
         初始化梦境重构器
         
         Args:
             model_name: 模型名称，默认为配置文件中的默认模型
+            use_deep_learning: 是否使用深度学习模型
+            checkpoint_path: 检查点路径（用于深度学习模型）
         """
         self.model_name = model_name or MODEL_CONFIG["default_model"]
         self.image_size = MODEL_CONFIG["image_size"]
         self.input_channels = MODEL_CONFIG["input_channels"]
         self.output_channels = MODEL_CONFIG["output_channels"]
         
-        # 初始化场景生成器
+        self.use_deep_learning = use_deep_learning and DEEP_LEARNING_AVAILABLE
+        
+        # 深度学习引擎
+        self.dl_engine: Optional[DeepLearningInferenceEngine] = None
+        
+        # 场景生成器（作为回退方案）
         self.scene_generator = SceneGenerator()
         
-        print(f"梦境重构器已初始化，使用模型: {self.model_name}")
+        # 风格插值器
+        self.style_interpolator = StyleInterpolator()
+        
+        # 初始化
+        if self.use_deep_learning:
+            self._init_deep_learning_engine(checkpoint_path)
+        
+        print(f"梦境重构器已初始化")
+        print(f"  - 模型: {self.model_name}")
+        print(f"  - 深度学习模式: {'启用' if self.use_deep_learning else '禁用'}")
+    
+    def _init_deep_learning_engine(self, checkpoint_path: Optional[str] = None):
+        """
+        初始化深度学习引擎
+        
+        Args:
+            checkpoint_path: 检查点路径
+        """
+        try:
+            print("  - 初始化深度学习推理引擎...")
+            
+            # 尝试使用全局引擎
+            self.dl_engine = get_global_engine()
+            
+            # 如果指定了检查点路径，尝试加载
+            if checkpoint_path:
+                self.dl_engine.load_model(checkpoint_path)
+            
+            # 检查模型是否加载成功
+            if self.dl_engine.is_loaded:
+                print("    ✓ 深度学习模型加载成功")
+            else:
+                print("    ⚠  深度学习模型未加载，将使用模拟模式")
+                print("      提示: 可以通过训练获得模型，或使用 --checkpoint 参数加载预训练模型")
+                
+        except Exception as e:
+            print(f"    ✗ 深度学习引擎初始化失败: {e}")
+            print("      将使用传统场景生成器作为回退方案")
+            self.use_deep_learning = False
     
     def preprocess_image(self, image: Image.Image) -> np.ndarray:
         """
@@ -89,6 +153,89 @@ class DreamReconstructor:
         Returns:
             重构后的风景图像
         """
+        # 限制风格比例范围
+        style_ratio = max(0.0, min(1.0, style_ratio))
+        
+        # 尝试使用深度学习模型
+        if self.use_deep_learning and self.dl_engine is not None:
+            try:
+                result = self._reconstruct_with_deep_learning(
+                    sketch_image, style_ratio, scene_type
+                )
+                return result
+            except Exception as e:
+                print(f"深度学习推理失败，使用回退方案: {e}")
+        
+        # 回退到传统场景生成器
+        return self._reconstruct_with_scene_generator(
+            sketch_image, style_ratio, scene_type
+        )
+    
+    def _reconstruct_with_deep_learning(self,
+                                        sketch_image: Image.Image,
+                                        style_ratio: float,
+                                        scene_type: Optional[str]) -> Image.Image:
+        """
+        使用深度学习模型进行重构
+        
+        Args:
+            sketch_image: 涂鸦图像
+            style_ratio: 风格比例
+            scene_type: 场景类型
+        
+        Returns:
+            生成的图像
+        """
+        if self.dl_engine is None:
+            raise ValueError("深度学习引擎未初始化")
+        
+        # 执行推理
+        result = self.dl_engine.infer(
+            image=sketch_image,
+            style_ratio=style_ratio,
+            scene_type=scene_type,
+            use_cache=False
+        )
+        
+        # 如果模型没有真正加载，结果可能是模拟的
+        # 检查是否需要进一步处理
+        if not self.dl_engine.is_loaded:
+            # 模型未加载，使用场景生成器增强结果
+            # 分析涂鸦特征
+            preprocessed = self.preprocess_image(sketch_image)
+            features = self._analyze_sketch(preprocessed)
+            
+            if scene_type is None:
+                scene_type = self._determine_scene_type(features)
+            
+            # 生成场景并与深度学习结果混合
+            base_scene = self.scene_generator.generate_scene(
+                scene_type=scene_type,
+                size=sketch_image.size,
+                style_ratio=style_ratio
+            )
+            
+            # 混合两种结果
+            result_image = self._blend_images(result.image, base_scene, style_ratio)
+            return result_image
+        
+        return result.image
+    
+    def _reconstruct_with_scene_generator(self,
+                                          sketch_image: Image.Image,
+                                          style_ratio: float,
+                                          scene_type: Optional[str]) -> Image.Image:
+        """
+        使用传统场景生成器进行重构（回退方案）
+        
+        Args:
+            sketch_image: 涂鸦图像
+            style_ratio: 风格比例
+            scene_type: 场景类型
+        
+        Returns:
+            生成的图像
+        """
         # 预处理输入图像
         preprocessed = self.preprocess_image(sketch_image)
         
@@ -120,9 +267,41 @@ class DreamReconstructor:
         # 后处理
         result = self.postprocess_image(np.array(styled_image))
         
+        # 调整大小以匹配输入
+        result = result.resize(sketch_image.size, Image.Resampling.LANCZOS)
+        
         return result
     
-    def _analyze_sketch(self, sketch_array: np.ndarray) -> dict:
+    def _blend_images(self,
+                      image1: Image.Image,
+                      image2: Image.Image,
+                      blend_ratio: float) -> Image.Image:
+        """
+        混合两张图像
+        
+        Args:
+            image1: 第一张图像
+            image2: 第二张图像
+            blend_ratio: 混合比例 (0.0=image1, 1.0=image2)
+        
+        Returns:
+            混合后的图像
+        """
+        # 确保大小一致
+        if image1.size != image2.size:
+            image2 = image2.resize(image1.size, Image.Resampling.LANCZOS)
+        
+        # 转换为数组
+        arr1 = np.array(image1).astype(np.float32)
+        arr2 = np.array(image2).astype(np.float32)
+        
+        # 混合
+        blended = arr1 * (1 - blend_ratio) + arr2 * blend_ratio
+        blended = np.clip(blended, 0, 255).astype(np.uint8)
+        
+        return Image.fromarray(blended)
+    
+    def _analyze_sketch(self, sketch_array: np.ndarray) -> Dict[str, Any]:
         """
         分析涂鸦的特征
         
@@ -151,7 +330,7 @@ class DreamReconstructor:
             "overall_brightness": np.mean(gray),
         }
     
-    def _analyze_colors(self, image_array: np.ndarray) -> dict:
+    def _analyze_colors(self, image_array: np.ndarray) -> Dict[str, Any]:
         """分析颜色特征"""
         # 计算各通道的平均值
         r_mean = np.mean(image_array[:, :, 0])
@@ -189,7 +368,7 @@ class DreamReconstructor:
         else:
             return "neutral"
     
-    def _analyze_lines(self, gray_array: np.ndarray) -> dict:
+    def _analyze_lines(self, gray_array: np.ndarray) -> Dict[str, Any]:
         """分析线条特征"""
         # 计算边缘密度
         edges = self._detect_edges(gray_array)
@@ -234,7 +413,7 @@ class DreamReconstructor:
         else:
             return "mixed"
     
-    def _analyze_composition(self, gray_array: np.ndarray) -> dict:
+    def _analyze_composition(self, gray_array: np.ndarray) -> Dict[str, Any]:
         """分析构图特征"""
         height, width = gray_array.shape
         center_y = height // 2
@@ -255,7 +434,7 @@ class DreamReconstructor:
             "lower_brightness": lower,
         }
     
-    def _determine_scene_type(self, features: dict) -> str:
+    def _determine_scene_type(self, features: Dict[str, Any]) -> str:
         """根据涂鸦特征确定场景类型"""
         colors = features["colors"]
         composition = features["composition"]
@@ -286,7 +465,7 @@ class DreamReconstructor:
     def _adjust_scene_to_sketch(self, 
                                 scene: Image.Image, 
                                 sketch: np.ndarray, 
-                                features: dict,
+                                features: Dict[str, Any],
                                 style_ratio: float) -> Image.Image:
         """根据涂鸦特征调整场景"""
         # 转换为数组
@@ -315,24 +494,31 @@ class DreamReconstructor:
         """应用风格效果"""
         # style_ratio: 0.0 = 完全现实, 1.0 = 完全艺术化
         
-        if style_ratio > 0.3:
-            # 艺术化效果：增加饱和度和对比度
-            enhancer = ImageEnhance.Color(image)
-            image = enhancer.enhance(1.0 + style_ratio * 0.8)
-            
-            enhancer = ImageEnhance.Contrast(image)
-            image = enhancer.enhance(1.0 + style_ratio * 0.3)
-            
-            # 轻微模糊模拟艺术效果
-            if style_ratio > 0.6:
-                blur_radius = (style_ratio - 0.6) * 2
-                image = image.filter(ImageFilter.GaussianBlur(radius=blur_radius))
-        else:
-            # 现实效果：稍微锐化
-            enhancer = ImageEnhance.Sharpness(image)
-            image = enhancer.enhance(1.2)
+        # 使用风格插值器
+        return self.style_interpolator.interpolate(
+            image=image,
+            style_ratio=style_ratio,
+            style1='realistic',
+            style2='vangogh'
+        )
+    
+    def get_model_info(self) -> Dict[str, Any]:
+        """
+        获取模型信息
         
-        return image
+        Returns:
+            包含模型信息的字典
+        """
+        info = {
+            'model_name': self.model_name,
+            'use_deep_learning': self.use_deep_learning,
+            'image_size': self.image_size,
+        }
+        
+        if self.dl_engine is not None:
+            info['dl_engine'] = self.dl_engine.get_model_info()
+        
+        return info
 
 
 class SceneGenerator:
