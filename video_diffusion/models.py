@@ -297,6 +297,329 @@ class SpatioTemporalPositionalEncoding(nn.Module):
 
 
 # =========================================================================
+# 时间步嵌入深度融合：AdaIN 和 FiLM 层
+# =========================================================================
+
+class AdaIN(nn.Module):
+    """
+    Adaptive Instance Normalization (AdaIN)
+    
+    参考：
+    - Arbitrary Style Transfer in Real-time with Adaptive Instance Normalization
+    - https://arxiv.org/abs/1703.06868
+    
+    将时间步嵌入转换为均值和标准差，用于归一化特征图
+    
+    公式：
+        AdaIN(x, s) = y * normalize(x) + b
+        其中 y, b 从时间步嵌入 s 计算得到
+    """
+    
+    def __init__(self,
+                 channels: int,
+                 embedding_dim: int,
+                 use_bias: bool = True):
+        """
+        初始化AdaIN层
+        
+        Args:
+            channels: 特征图通道数
+            embedding_dim: 时间步嵌入维度
+            use_bias: 是否使用偏置项
+        """
+        super().__init__()
+        
+        self.channels = channels
+        self.embedding_dim = embedding_dim
+        self.use_bias = use_bias
+        
+        # 将时间步嵌入投影为缩放因子和偏置
+        # output = 2 * channels 是因为需要 scale (gamma) 和 shift (beta)
+        self.linear = nn.Linear(embedding_dim, 2 * channels if use_bias else channels)
+        
+        # 初始化权重
+        nn.init.zeros_(self.linear.weight)
+        if self.linear.bias is not None:
+            # 初始化为1和0，这样初始时不改变特征
+            if use_bias:
+                nn.init.constant_(self.linear.bias[:channels], 1.0)
+                nn.init.constant_(self.linear.bias[channels:], 0.0)
+            else:
+                nn.init.constant_(self.linear.bias, 1.0)
+    
+    def forward(self,
+                x: torch.Tensor,
+                time_emb: torch.Tensor) -> torch.Tensor:
+        """
+        前向传播
+        
+        Args:
+            x: 特征图 (batch_size, channels, ...) 或 (batch_size, ..., channels)
+            time_emb: 时间步嵌入 (batch_size, embedding_dim)
+        
+        Returns:
+            归一化后的特征图
+        """
+        batch_size = x.shape[0]
+        
+        # 投影时间步嵌入
+        emb = self.linear(time_emb)
+        
+        # 处理不同的输入形状
+        if x.dim() == 5:
+            # (batch_size, channels, frames, height, width) - 3D卷积格式
+            _, channels, _, _, _ = x.shape
+            emb = emb.view(batch_size, -1, 1, 1, 1)
+            
+            # 计算实例归一化
+            mean = x.mean(dim=[2, 3, 4], keepdim=True)
+            var = x.var(dim=[2, 3, 4], keepdim=True)
+            x_normalized = (x - mean) * torch.rsqrt(var + 1e-6)
+            
+            # 应用AdaIN
+            if self.use_bias:
+                scale = emb[:, :self.channels]
+                shift = emb[:, self.channels:]
+                return scale * x_normalized + shift
+            else:
+                return emb * x_normalized
+        
+        elif x.dim() == 4:
+            # (batch_size, frames, height, width, channels) -> 不对，应该是3D或2D
+            if x.shape[1] == self.channels:
+                # (batch_size, channels, height, width)
+                emb = emb.view(batch_size, -1, 1, 1)
+                spatial_dims = [2, 3]
+            else:
+                # (batch_size, height, width, channels)
+                emb = emb.view(batch_size, 1, 1, -1)
+                spatial_dims = [1, 2]
+            
+            mean = x.mean(dim=spatial_dims, keepdim=True)
+            var = x.var(dim=spatial_dims, keepdim=True)
+            x_normalized = (x - mean) * torch.rsqrt(var + 1e-6)
+            
+            if self.use_bias:
+                if emb.shape[1] == 2 * self.channels:
+                    scale = emb[:, :self.channels]
+                    shift = emb[:, self.channels:]
+                else:
+                    scale = emb[..., :self.channels]
+                    shift = emb[..., self.channels:]
+                return scale * x_normalized + shift
+            else:
+                return emb * x_normalized
+        
+        elif x.dim() == 3:
+            # (batch_size, seq_len, channels) - 序列格式
+            _, seq_len, channels = x.shape
+            emb = emb.view(batch_size, 1, -1)
+            
+            # 计算均值和方差
+            mean = x.mean(dim=[1], keepdim=True)
+            var = x.var(dim=[1], keepdim=True)
+            x_normalized = (x - mean) * torch.rsqrt(var + 1e-6)
+            
+            # 应用AdaIN
+            if self.use_bias:
+                scale = emb[..., :self.channels]
+                shift = emb[..., self.channels:]
+                return scale * x_normalized + shift
+            else:
+                return emb * x_normalized
+        
+        else:
+            raise ValueError(f"Unsupported input shape: {x.shape}")
+
+
+class FiLM(nn.Module):
+    """
+    Feature-wise Linear Modulation (FiLM)
+    
+    参考：
+    - FiLM: Visual Reasoning with a General Conditioning Layer
+    - https://arxiv.org/abs/1709.07871
+    
+    与AdaIN类似，但不进行显式的归一化，直接应用线性变换
+    
+    公式：
+        FiLM(x, s) = gamma * x + beta
+        其中 gamma, beta 从时间步嵌入 s 计算得到
+    """
+    
+    def __init__(self,
+                 channels: int,
+                 embedding_dim: int,
+                 use_bias: bool = True):
+        """
+        初始化FiLM层
+        
+        Args:
+            channels: 特征图通道数
+            embedding_dim: 时间步嵌入维度
+            use_bias: 是否使用偏置项
+        """
+        super().__init__()
+        
+        self.channels = channels
+        self.embedding_dim = embedding_dim
+        self.use_bias = use_bias
+        
+        # 将时间步嵌入投影为缩放因子和偏置
+        self.linear = nn.Linear(embedding_dim, 2 * channels if use_bias else channels)
+        
+        # 初始化权重
+        nn.init.zeros_(self.linear.weight)
+        if self.linear.bias is not None:
+            if use_bias:
+                nn.init.constant_(self.linear.bias[:channels], 1.0)
+                nn.init.constant_(self.linear.bias[channels:], 0.0)
+            else:
+                nn.init.constant_(self.linear.bias, 1.0)
+    
+    def forward(self,
+                x: torch.Tensor,
+                time_emb: torch.Tensor) -> torch.Tensor:
+        """
+        前向传播
+        
+        Args:
+            x: 特征图 (batch_size, channels, ...)
+            time_emb: 时间步嵌入 (batch_size, embedding_dim)
+        
+        Returns:
+            调制后的特征图
+        """
+        batch_size = x.shape[0]
+        
+        # 投影时间步嵌入
+        emb = self.linear(time_emb)
+        
+        # 根据输入维度调整
+        if x.dim() == 5:
+            emb = emb.view(batch_size, -1, 1, 1, 1)
+            if self.use_bias:
+                scale = emb[:, :self.channels]
+                shift = emb[:, self.channels:]
+                return scale * x + shift
+            else:
+                return emb * x
+        
+        elif x.dim() == 4:
+            if x.shape[1] == self.channels:
+                emb = emb.view(batch_size, -1, 1, 1)
+            else:
+                emb = emb.view(batch_size, 1, 1, -1)
+            
+            if self.use_bias:
+                if emb.shape[1] == 2 * self.channels:
+                    scale = emb[:, :self.channels]
+                    shift = emb[:, self.channels:]
+                else:
+                    scale = emb[..., :self.channels]
+                    shift = emb[..., self.channels:]
+                return scale * x + shift
+            else:
+                return emb * x
+        
+        elif x.dim() == 3:
+            emb = emb.view(batch_size, 1, -1)
+            if self.use_bias:
+                scale = emb[..., :self.channels]
+                shift = emb[..., self.channels:]
+                return scale * x + shift
+            else:
+                return emb * x
+        
+        else:
+            raise ValueError(f"Unsupported input shape: {x.shape}")
+
+
+class ScaleShiftNorm(nn.Module):
+    """
+    缩放移位归一化
+    
+    结合了GroupNorm和FiLM调制
+    
+    参考：
+    - Improved Denoising Diffusion Probabilistic Models
+    - https://arxiv.org/abs/2102.09672
+    
+    这是Stable Diffusion中使用的方法
+    """
+    
+    def __init__(self,
+                 channels: int,
+                 embedding_dim: int,
+                 norm_groups: int = 32,
+                 eps: float = 1e-6):
+        """
+        初始化缩放移位归一化层
+        
+        Args:
+            channels: 通道数
+            embedding_dim: 嵌入维度
+            norm_groups: GroupNorm的组数
+            eps: 数值稳定的epsilon
+        """
+        super().__init__()
+        
+        self.channels = channels
+        self.eps = eps
+        
+        # GroupNorm
+        self.norm = nn.GroupNorm(norm_groups, channels, eps=eps)
+        
+        # 时间步嵌入投影
+        self.emb_proj = nn.Sequential(
+            nn.SiLU(),
+            nn.Linear(embedding_dim, 2 * channels)
+        )
+        
+        # 初始化权重为0，这样初始时是恒等变换
+        nn.init.zeros_(self.emb_proj[1].weight)
+        nn.init.constant_(self.emb_proj[1].bias[:channels], 1.0)
+        nn.init.constant_(self.emb_proj[1].bias[channels:], 0.0)
+    
+    def forward(self,
+                x: torch.Tensor,
+                time_emb: torch.Tensor) -> torch.Tensor:
+        """
+        前向传播
+        
+        Args:
+            x: 特征图 (batch_size, channels, frames, height, width) 或 (batch_size, channels, ...)
+            time_emb: 时间步嵌入 (batch_size, embedding_dim)
+        
+        Returns:
+            调制后的特征图
+        """
+        batch_size = x.shape[0]
+        channels = x.shape[1]
+        
+        # 计算缩放和移位
+        emb = self.emb_proj(time_emb)
+        
+        # 扩展维度
+        if x.dim() == 5:
+            emb = emb.view(batch_size, -1, 1, 1, 1)
+        elif x.dim() == 4:
+            emb = emb.view(batch_size, -1, 1, 1)
+        else:
+            raise ValueError(f"Unsupported input shape: {x.shape}")
+        
+        # 分离gamma和beta
+        gamma = emb[:, :channels]
+        beta = emb[:, channels:]
+        
+        # GroupNorm
+        x_norm = self.norm(x)
+        
+        # 应用线性调制
+        return gamma * x_norm + beta
+
+
+# =========================================================================
 # 注意力机制
 # =========================================================================
 
@@ -631,32 +954,65 @@ class DiTBlock(nn.Module):
     - https://arxiv.org/abs/2212.09748
     
     结构：
-    LayerNorm -> Attention -> Skip Connection
-    LayerNorm -> MLP -> Skip Connection
+    AdaIN/FiLM -> LayerNorm -> Attention -> Skip Connection
+    AdaIN/FiLM -> LayerNorm -> MLP -> Skip Connection
+    
+    关键改进：使用AdaIN/FiLM深度融合时间步嵌入
     """
     
     def __init__(self,
                  hidden_size: int,
                  num_heads: int,
+                 time_emb_dim: int,
                  mlp_ratio: float = 4.0,
-                 dropout: float = 0.0):
+                 dropout: float = 0.0,
+                 use_adain: bool = True,
+                 norm_groups: int = 32):
         """
         初始化DiT块
         
         Args:
             hidden_size: 隐藏层大小
             num_heads: 注意力头数
+            time_emb_dim: 时间步嵌入维度
             mlp_ratio: MLP扩展倍率
             dropout: Dropout率
+            use_adain: 是否使用AdaIN（否则使用ScaleShiftNorm）
+            norm_groups: GroupNorm的组数
         """
         super().__init__()
         
         self.hidden_size = hidden_size
         self.num_heads = num_heads
+        self.use_adain = use_adain
+        
+        # 时间步嵌入调制层
+        if use_adain:
+            self.adain1 = AdaIN(
+                channels=hidden_size,
+                embedding_dim=time_emb_dim,
+                use_bias=True
+            )
+            self.adain2 = AdaIN(
+                channels=hidden_size,
+                embedding_dim=time_emb_dim,
+                use_bias=True
+            )
+        else:
+            self.norm_mod1 = ScaleShiftNorm(
+                channels=hidden_size,
+                embedding_dim=time_emb_dim,
+                norm_groups=min(norm_groups, hidden_size // 4)
+            )
+            self.norm_mod2 = ScaleShiftNorm(
+                channels=hidden_size,
+                embedding_dim=time_emb_dim,
+                norm_groups=min(norm_groups, hidden_size // 4)
+            )
         
         # LayerNorm
-        self.norm1 = nn.LayerNorm(hidden_size)
-        self.norm2 = nn.LayerNorm(hidden_size)
+        self.norm_attn = nn.LayerNorm(hidden_size)
+        self.norm_mlp = nn.LayerNorm(hidden_size)
         
         # 注意力
         self.attn = Attention(
@@ -676,21 +1032,64 @@ class DiTBlock(nn.Module):
             nn.Dropout(dropout)
         )
     
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self,
+                x: torch.Tensor,
+                time_emb: torch.Tensor) -> torch.Tensor:
         """
-        前向传播
+        前向传播（支持时间步嵌入）
         
         Args:
             x: 输入张量 (batch_size, seq_len, hidden_size)
+            time_emb: 时间步嵌入 (batch_size, time_emb_dim)
         
         Returns:
             输出张量
         """
+        # 保存残差
+        residual = x
+        
+        # 第一部分：注意力 + AdaIN/FiLM
+        # 应用时间步嵌入调制
+        if self.use_adain:
+            # AdaIN需要5D/4D格式，我们需要调整
+            # 对于3D的 (batch_size, seq_len, hidden_size)
+            x_modulated = self.adain1(x, time_emb)
+        else:
+            # ScaleShiftNorm需要 (batch_size, channels, ...) 格式
+            # 先转换：(batch_size, seq_len, channels) -> (batch_size, channels, seq_len)
+            x_for_norm = x.permute(0, 2, 1).contiguous()
+            x_modulated = self.norm_mod1(x_for_norm.unsqueeze(-1).unsqueeze(-1), time_emb)
+            # 恢复形状：(batch_size, channels, seq_len, 1, 1) -> (batch_size, seq_len, channels)
+            x_modulated = x_modulated.squeeze(-1).squeeze(-1).permute(0, 2, 1).contiguous()
+        
+        # LayerNorm
+        x_norm = self.norm_attn(x_modulated)
+        
         # 注意力
-        x = x + self.attn(self.norm1(x))
+        x_attn = self.attn(x_norm)
+        
+        # 残差连接
+        x = residual + x_attn
+        
+        # 第二部分：MLP + AdaIN/FiLM
+        residual = x
+        
+        # 应用时间步嵌入调制
+        if self.use_adain:
+            x_modulated = self.adain2(x, time_emb)
+        else:
+            x_for_norm = x.permute(0, 2, 1).contiguous()
+            x_modulated = self.norm_mod2(x_for_norm.unsqueeze(-1).unsqueeze(-1), time_emb)
+            x_modulated = x_modulated.squeeze(-1).squeeze(-1).permute(0, 2, 1).contiguous()
+        
+        # LayerNorm
+        x_norm = self.norm_mlp(x_modulated)
         
         # MLP
-        x = x + self.mlp(self.norm2(x))
+        x_mlp = self.mlp(x_norm)
+        
+        # 残差连接
+        x = residual + x_mlp
         
         return x
 
@@ -702,42 +1101,104 @@ class SpatioTemporalDiTBlock(nn.Module):
     在空间和时间维度上分别执行注意力操作
     
     结构：
-    LayerNorm -> SpatialAttention -> Skip Connection
-    LayerNorm -> TemporalAttention -> Skip Connection
-    LayerNorm -> MLP -> Skip Connection
+    AdaIN/FiLM -> LayerNorm -> SpatialAttention -> Skip Connection
+    AdaIN/FiLM -> LayerNorm -> TemporalAttention -> Skip Connection
+    AdaIN/FiLM -> LayerNorm -> CrossAttention -> Skip Connection（可选）
+    AdaIN/FiLM -> LayerNorm -> MLP -> Skip Connection
     
-    可选：Cross Attention 用于条件生成
+    关键改进：使用AdaIN/FiLM深度融合时间步嵌入
     """
     
     def __init__(self,
                  hidden_size: int,
                  num_heads: int,
+                 time_emb_dim: int,
                  mlp_ratio: float = 4.0,
                  dropout: float = 0.0,
                  use_cross_attention: bool = False,
-                 context_dim: Optional[int] = None):
+                 context_dim: Optional[int] = None,
+                 use_adain: bool = True,
+                 use_causal_temporal_mask: bool = False):
         """
-        初始化时空DiT块
+        初始化时空DiT块（支持时间步嵌入）
         
         Args:
             hidden_size: 隐藏层大小
             num_heads: 注意力头数
+            time_emb_dim: 时间步嵌入维度
             mlp_ratio: MLP扩展倍率
             dropout: Dropout率
             use_cross_attention: 是否使用交叉注意力
             context_dim: 上下文维度（用于交叉注意力）
+            use_adain: 是否使用AdaIN
+            use_causal_temporal_mask: 时间注意力是否使用因果掩码
         """
         super().__init__()
         
         self.hidden_size = hidden_size
         self.num_heads = num_heads
         self.use_cross_attention = use_cross_attention
+        self.use_adain = use_adain
         
         # LayerNorms
         self.norm1 = nn.LayerNorm(hidden_size)
         self.norm2 = nn.LayerNorm(hidden_size)
         self.norm3 = nn.LayerNorm(hidden_size)
         
+        # 时间步嵌入调制层 - AdaIN 或 ScaleShiftNorm
+        if use_adain:
+            # 空间注意力的AdaIN
+            self.adain_spatial = AdaIN(
+                channels=hidden_size,
+                embedding_dim=time_emb_dim,
+                use_bias=True
+            )
+            # 时间注意力的AdaIN
+            self.adain_temporal = AdaIN(
+                channels=hidden_size,
+                embedding_dim=time_emb_dim,
+                use_bias=True
+            )
+            # MLP的AdaIN
+            self.adain_mlp = AdaIN(
+                channels=hidden_size,
+                embedding_dim=time_emb_dim,
+                use_bias=True
+            )
+            
+            # 交叉注意力的AdaIN（如果启用）
+            if use_cross_attention:
+                self.adain_cross = AdaIN(
+                    channels=hidden_size,
+                    embedding_dim=time_emb_dim,
+                    use_bias=True
+                )
+        else:
+            # 使用ScaleShiftNorm
+            self.norm_mod1 = ScaleShiftNorm(
+                channels=hidden_size,
+                embedding_dim=time_emb_dim,
+                norm_groups=min(32, hidden_size // 4)
+            )
+            self.norm_mod2 = ScaleShiftNorm(
+                channels=hidden_size,
+                embedding_dim=time_emb_dim,
+                norm_groups=min(32, hidden_size // 4)
+            )
+            self.norm_mod3 = ScaleShiftNorm(
+                channels=hidden_size,
+                embedding_dim=time_emb_dim,
+                norm_groups=min(32, hidden_size // 4)
+            )
+            
+            if use_cross_attention:
+                self.norm_mod_cross = ScaleShiftNorm(
+                    channels=hidden_size,
+                    embedding_dim=time_emb_dim,
+                    norm_groups=min(32, hidden_size // 4)
+                )
+        
+        # 交叉注意力（可选）
         if use_cross_attention:
             self.norm_cross = nn.LayerNorm(hidden_size)
             self.cross_attn = CrossAttention(
@@ -761,7 +1222,8 @@ class SpatioTemporalDiTBlock(nn.Module):
             channels=hidden_size,
             heads=num_heads,
             dim_head=hidden_size // num_heads,
-            dropout=dropout
+            dropout=dropout,
+            use_causal_mask=use_causal_temporal_mask
         )
         
         # MLP
@@ -776,12 +1238,14 @@ class SpatioTemporalDiTBlock(nn.Module):
     
     def forward(self,
                 x: torch.Tensor,
+                time_emb: torch.Tensor,
                 context: Optional[torch.Tensor] = None) -> torch.Tensor:
         """
-        前向传播
+        前向传播（完整实现，支持时间步嵌入）
         
         Args:
             x: 输入张量 (batch_size, num_frames, height, width, hidden_size)
+            time_emb: 时间步嵌入 (batch_size, time_emb_dim)
             context: 上下文张量（用于交叉注意力）
         
         Returns:
@@ -789,32 +1253,243 @@ class SpatioTemporalDiTBlock(nn.Module):
         """
         batch_size, num_frames, height, width, hidden_size = x.shape
         
+        # =====================================================================
+        # 第一部分：空间注意力 + AdaIN/FiLM
+        # =====================================================================
+        residual = x
+        
+        # 应用时间步嵌入调制
+        if self.use_adain:
+            # AdaIN需要 (batch_size, channels, ...) 格式
+            # 转换：(batch_size, num_frames, height, width, channels) ->
+            #        (batch_size, channels, num_frames, height, width)
+            x_for_adain = x.permute(0, 4, 1, 2, 3).contiguous()
+            x_modulated = self.adain_spatial(x_for_adain, time_emb)
+            # 恢复形状
+            x_modulated = x_modulated.permute(0, 2, 3, 4, 1).contiguous()
+        else:
+            # ScaleShiftNorm
+            x_for_norm = x.permute(0, 4, 1, 2, 3).contiguous()
+            x_modulated = self.norm_mod1(x_for_norm, time_emb)
+            x_modulated = x_modulated.permute(0, 2, 3, 4, 1).contiguous()
+        
+        # LayerNorm
+        x_norm = self.norm1(x_modulated)
+        
         # 空间注意力
-        # 先进行LayerNorm
-        x_norm = self.norm1(x)
-        x = x + self.spatial_attn(x_norm)
+        x_attn = self.spatial_attn(x_norm)
+        
+        # 残差连接
+        x = residual + x_attn
+        
+        # =====================================================================
+        # 第二部分：时间注意力 + AdaIN/FiLM
+        # =====================================================================
+        residual = x
+        
+        # 应用时间步嵌入调制
+        if self.use_adain:
+            x_for_adain = x.permute(0, 4, 1, 2, 3).contiguous()
+            x_modulated = self.adain_temporal(x_for_adain, time_emb)
+            x_modulated = x_modulated.permute(0, 2, 3, 4, 1).contiguous()
+        else:
+            x_for_norm = x.permute(0, 4, 1, 2, 3).contiguous()
+            x_modulated = self.norm_mod2(x_for_norm, time_emb)
+            x_modulated = x_modulated.permute(0, 2, 3, 4, 1).contiguous()
+        
+        # LayerNorm
+        x_norm = self.norm2(x_modulated)
         
         # 时间注意力
-        x_norm = self.norm2(x)
-        x = x + self.temporal_attn(x_norm)
+        x_attn = self.temporal_attn(x_norm)
         
-        # 交叉注意力（如果启用）
+        # 残差连接
+        x = residual + x_attn
+        
+        # =====================================================================
+        # 第三部分：交叉注意力（可选） + AdaIN/FiLM
+        # =====================================================================
         if self.use_cross_attention and context is not None:
-            x_norm = self.norm_cross(x)
-            x = x + self.cross_attn(x_norm, context)
+            residual = x
+            
+            # 应用时间步嵌入调制
+            if self.use_adain:
+                x_for_adain = x.permute(0, 4, 1, 2, 3).contiguous()
+                x_modulated = self.adain_cross(x_for_adain, time_emb)
+                x_modulated = x_modulated.permute(0, 2, 3, 4, 1).contiguous()
+            else:
+                x_for_norm = x.permute(0, 4, 1, 2, 3).contiguous()
+                x_modulated = self.norm_mod_cross(x_for_norm, time_emb)
+                x_modulated = x_modulated.permute(0, 2, 3, 4, 1).contiguous()
+            
+            # LayerNorm
+            x_norm = self.norm_cross(x_modulated)
+            
+            # 交叉注意力
+            x_attn = self.cross_attn(x_norm, context)
+            
+            # 残差连接
+            x = residual + x_attn
+        
+        # =====================================================================
+        # 第四部分：MLP + AdaIN/FiLM
+        # =====================================================================
+        residual = x
+        
+        # 应用时间步嵌入调制
+        if self.use_adain:
+            x_for_adain = x.permute(0, 4, 1, 2, 3).contiguous()
+            x_modulated = self.adain_mlp(x_for_adain, time_emb)
+            x_modulated = x_modulated.permute(0, 2, 3, 4, 1).contiguous()
+        else:
+            x_for_norm = x.permute(0, 4, 1, 2, 3).contiguous()
+            x_modulated = self.norm_mod3(x_for_norm, time_emb)
+            x_modulated = x_modulated.permute(0, 2, 3, 4, 1).contiguous()
+        
+        # LayerNorm
+        x_norm = self.norm3(x_modulated)
+        
+        # 将5D展平为3D进行MLP
+        x_reshaped = x_norm.reshape(-1, hidden_size)
         
         # MLP
-        x_norm = self.norm3(x)
+        x_mlp = self.mlp(x_reshaped)
         
-        # MLP需要2D或3D输入，将5D展平为3D
-        x_reshaped = x_norm.view(batch_size * num_frames, height * width, hidden_size)
-        x_reshaped = self.mlp(x_reshaped)
+        # 恢复形状
+        x_mlp = x_mlp.reshape(batch_size, num_frames, height, width, hidden_size)
         
-        # 恢复形状并添加残差
-        x_reshaped = x_reshaped.view(batch_size, num_frames, height, width, hidden_size)
-        x = x + x_reshaped
+        # 残差连接
+        x = residual + x_mlp
         
         return x
+
+
+# =========================================================================
+# 3D下采样和上采样
+# =========================================================================
+
+class Downsample3D(nn.Module):
+    """
+    3D下采样
+    使用卷积实现
+    """
+    
+    def __init__(self,
+                 channels: int,
+                 use_conv: bool = True,
+                 spatial_kernel: int = 3,
+                 temporal_kernel: int = 1):
+        """
+        初始化下采样
+        
+        Args:
+            channels: 通道数
+            use_conv: 是否使用卷积
+            spatial_kernel: 空间核大小
+            temporal_kernel: 时间核大小
+        """
+        super().__init__()
+        
+        self.use_conv = use_conv
+        
+        if use_conv:
+            stride = (temporal_kernel if temporal_kernel > 1 else 1, 2, 2)
+            self.conv = nn.Conv3d(
+                channels, channels,
+                kernel_size=(temporal_kernel, spatial_kernel, spatial_kernel),
+                stride=stride,
+                padding=(temporal_kernel // 2, spatial_kernel // 2, spatial_kernel // 2)
+            )
+    
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        前向传播
+        
+        Args:
+            x: 输入张量
+        
+        Returns:
+            下采样后的张量
+        """
+        if self.use_conv:
+            return self.conv(x)
+        else:
+            return F.avg_pool3d(x, (1, 2, 2), stride=(1, 2, 2))
+
+
+class Upsample3D(nn.Module):
+    """
+    3D上采样
+    使用反卷积或插值
+    """
+    
+    def __init__(self,
+                 channels: int,
+                 use_conv: bool = True,
+                 use_conv_transpose: bool = False,
+                 spatial_scale: int = 2,
+                 temporal_scale: int = 1):
+        """
+        初始化上采样
+        
+        Args:
+            channels: 通道数
+            use_conv: 是否使用卷积
+            use_conv_transpose: 是否使用反卷积
+            spatial_scale: 空间上采样倍率
+            temporal_scale: 时间上采样倍率
+        """
+        super().__init__()
+        
+        self.use_conv = use_conv
+        self.use_conv_transpose = use_conv_transpose
+        self.spatial_scale = spatial_scale
+        self.temporal_scale = temporal_scale
+        
+        if use_conv:
+            if use_conv_transpose:
+                self.conv = nn.ConvTranspose3d(
+                    channels, channels,
+                    kernel_size=(temporal_scale if temporal_scale > 1 else 1, 4, 4),
+                    stride=(temporal_scale if temporal_scale > 1 else 1, spatial_scale, spatial_scale),
+                    padding=(0 if temporal_scale == 1 else temporal_scale // 2, 1, 1)
+                )
+            else:
+                self.conv = nn.Conv3d(
+                    channels, channels,
+                    kernel_size=3, padding=1
+                )
+    
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        前向传播
+        
+        Args:
+            x: 输入张量
+        
+        Returns:
+            上采样后的张量
+        """
+        if self.use_conv_transpose:
+            return self.conv(x)
+        else:
+            if self.temporal_scale > 1:
+                x = F.interpolate(
+                    x,
+                    scale_factor=(self.temporal_scale, self.spatial_scale, self.spatial_scale),
+                    mode='nearest'
+                )
+            else:
+                x = F.interpolate(
+                    x,
+                    scale_factor=(1, self.spatial_scale, self.spatial_scale),
+                    mode='nearest'
+                )
+            
+            if self.use_conv:
+                x = self.conv(x)
+            
+            return x
 
 
 # =========================================================================
@@ -892,32 +1567,132 @@ class SpatioTemporalUNet(nn.Module):
             padding=(0, 1, 1)
         )
         
+        # 通道倍率
+        channel_mult = (1, 2, 4, 4)
+        
         # 编码器
         self.encoder_blocks = nn.ModuleList()
+        self.encoder_channels = [model_channels]
         ch = model_channels
         ds = 1  # downsampling factor
         
-        # 初始化时创建简单的卷积块
-        # 实际实现中需要更复杂的残差块结构
-        from video_diffusion.attention import Conv3DResBlock
-        
-        # 第一个分辨率级别
-        for i in range(num_res_blocks):
+        # 构建编码器
+        for i_level, mult in enumerate(channel_mult):
             # 添加残差块
-            self.encoder_blocks.append(
-                Conv3DResBlock(
-                    channels=ch,
-                    emb_channels=model_channels,
-                    dropout=dropout
+            for _ in range(num_res_blocks):
+                out_ch = model_channels * mult
+                
+                # 添加Conv3DResBlock（使用文件内定义的类）
+                self.encoder_blocks.append(
+                    Conv3DResBlock(
+                        channels=ch,
+                        emb_channels=model_channels,
+                        dropout=dropout,
+                        use_scale_shift_norm=True
+                    )
                 )
+                ch = out_ch
+                self.encoder_channels.append(ch)
+                
+                # 如果需要，添加注意力块
+                if ds in attention_resolutions:
+                    self.encoder_blocks.append(
+                        SpatioTemporalDiTBlock(
+                            hidden_size=ch,
+                            num_heads=num_heads,
+                            time_emb_dim=model_channels,
+                            dropout=dropout,
+                            use_cross_attention=use_cross_attention,
+                            context_dim=context_dim,
+                            use_adain=True
+                        )
+                    )
+            
+            # 不是最后一层时添加下采样
+            if i_level != len(channel_mult) - 1:
+                self.encoder_blocks.append(
+                    Downsample3D(channels=ch, use_conv=True)
+                )
+                ds *= 2
+        
+        # 中间层
+        self.middle_blocks = nn.ModuleList([
+            # 残差块
+            Conv3DResBlock(
+                channels=ch,
+                emb_channels=model_channels,
+                dropout=dropout,
+                use_scale_shift_norm=True
+            ),
+            # 注意力块
+            SpatioTemporalDiTBlock(
+                hidden_size=ch,
+                num_heads=num_heads,
+                time_emb_dim=model_channels,
+                dropout=dropout,
+                use_cross_attention=use_cross_attention,
+                context_dim=context_dim,
+                use_adain=True
+            ),
+            # 另一个残差块
+            Conv3DResBlock(
+                channels=ch,
+                emb_channels=model_channels,
+                dropout=dropout,
+                use_scale_shift_norm=True
             )
+        ])
         
         # 解码器
         self.decoder_blocks = nn.ModuleList()
         
-        # 输出卷积
+        # 反转通道倍率
+        reversed_channel_mult = list(reversed(channel_mult))
+        
+        for i_level, mult in enumerate(reversed_channel_mult):
+            out_ch = model_channels * mult
+            
+            # 每个分辨率添加额外的残差块
+            for _ in range(num_res_blocks + 1):
+                # 解码器有跳跃连接，所以输入通道是两倍
+                in_ch = ch + self.encoder_channels.pop()
+                
+                self.decoder_blocks.append(
+                    Conv3DResBlock(
+                        channels=in_ch,
+                        emb_channels=model_channels,
+                        dropout=dropout,
+                        use_scale_shift_norm=True
+                    )
+                )
+                ch = out_ch
+                
+                # 添加注意力块
+                if ds in attention_resolutions:
+                    self.decoder_blocks.append(
+                        SpatioTemporalDiTBlock(
+                            hidden_size=ch,
+                            num_heads=num_heads,
+                            time_emb_dim=model_channels,
+                            dropout=dropout,
+                            use_cross_attention=use_cross_attention,
+                            context_dim=context_dim,
+                            use_adain=True
+                        )
+                    )
+            
+            # 不是最后一层时添加上采样
+            if i_level != len(reversed_channel_mult) - 1:
+                self.decoder_blocks.append(
+                    Upsample3D(channels=ch, use_conv=True)
+                )
+                ds //= 2
+        
+        # 最终归一化和卷积
+        self.final_norm = nn.GroupNorm(32, ch)
+        self.final_act = nn.SiLU()
         self.output_conv = nn.Conv3d(
-            model_channels, out_channels,
+            ch, out_channels,
             kernel_size=(1, 3, 3),
             padding=(0, 1, 1)
         )
@@ -927,7 +1702,7 @@ class SpatioTemporalUNet(nn.Module):
                 timesteps: torch.Tensor,
                 context: Optional[torch.Tensor] = None) -> torch.Tensor:
         """
-        前向传播
+        前向传播（完整实现）
         
         Args:
             x: 输入张量 (batch_size, channels, num_frames, height, width)
@@ -944,10 +1719,80 @@ class SpatioTemporalUNet(nn.Module):
         # 输入卷积
         h = self.input_conv(x)
         
-        # 简单的编码器-解码器结构示例
-        # 实际实现中需要更复杂的下采样和上采样
+        # =====================================================================
+        # 编码器
+        # =====================================================================
+        # 保存用于跳跃连接的张量
+        hs = [h]
         
-        # 输出卷积
+        for block in self.encoder_blocks:
+            if isinstance(block, Conv3DResBlock):
+                # Conv3DResBlock: (batch_size, channels, frames, height, width)
+                h = block(h, t_emb)
+            elif isinstance(block, SpatioTemporalDiTBlock):
+                # SpatioTemporalDiTBlock 需要 5D 但维度顺序不同
+                # (batch_size, channels, frames, height, width) ->
+                # (batch_size, frames, height, width, channels)
+                h_permuted = h.permute(0, 2, 3, 4, 1).contiguous()
+                h_permuted = block(h_permuted, t_emb, context)
+                # 恢复维度
+                h = h_permuted.permute(0, 4, 1, 2, 3).contiguous()
+            elif isinstance(block, Downsample3D):
+                # 下采样
+                h = block(h)
+            
+            # 保存用于跳跃连接
+            hs.append(h)
+        
+        # =====================================================================
+        # 中间层
+        # =====================================================================
+        for block in self.middle_blocks:
+            if isinstance(block, Conv3DResBlock):
+                h = block(h, t_emb)
+            elif isinstance(block, SpatioTemporalDiTBlock):
+                h_permuted = h.permute(0, 2, 3, 4, 1).contiguous()
+                h_permuted = block(h_permuted, t_emb, context)
+                h = h_permuted.permute(0, 4, 1, 2, 3).contiguous()
+        
+        # =====================================================================
+        # 解码器
+        # =====================================================================
+        for block in self.decoder_blocks:
+            if isinstance(block, Conv3DResBlock):
+                # 跳跃连接：从 hs 中取出并拼接
+                h_skip = hs.pop()
+                
+                # 确保形状匹配
+                if h.shape != h_skip.shape:
+                    # 裁剪或插值以匹配
+                    if h.shape[2] != h_skip.shape[2] or h.shape[3] != h_skip.shape[3] or h.shape[4] != h_skip.shape[4]:
+                        h = F.interpolate(
+                            h,
+                            size=(h_skip.shape[2], h_skip.shape[3], h_skip.shape[4]),
+                            mode='nearest'
+                        )
+                
+                # 拼接
+                h = torch.cat([h, h_skip], dim=1)
+                
+                # 通过残差块
+                h = block(h, t_emb)
+                
+            elif isinstance(block, SpatioTemporalDiTBlock):
+                h_permuted = h.permute(0, 2, 3, 4, 1).contiguous()
+                h_permuted = block(h_permuted, t_emb, context)
+                h = h_permuted.permute(0, 4, 1, 2, 3).contiguous()
+                
+            elif isinstance(block, Upsample3D):
+                # 上采样
+                h = block(h)
+        
+        # =====================================================================
+        # 输出
+        # =====================================================================
+        h = self.final_norm(h)
+        h = self.final_act(h)
         out = self.output_conv(h)
         
         return out
@@ -1009,10 +1854,10 @@ class SpatioTemporalTransformer(nn.Module):
         self.learn_sigma = learn_sigma
         
         # 计算补丁数量
-        num_patches_frames = input_size[0] // patch_size[0]
-        num_patches_height = input_size[1] // patch_size[1]
-        num_patches_width = input_size[2] // patch_size[2]
-        num_patches = num_patches_frames * num_patches_height * num_patches_width
+        self.num_patches_frames = input_size[0] // patch_size[0]
+        self.num_patches_height = input_size[1] // patch_size[1]
+        self.num_patches_width = input_size[2] // patch_size[2]
+        num_patches = self.num_patches_frames * self.num_patches_height * self.num_patches_width
         
         # 补丁嵌入
         patch_dim = patch_size[0] * patch_size[1] * patch_size[2] * in_channels
@@ -1035,10 +1880,12 @@ class SpatioTemporalTransformer(nn.Module):
             SpatioTemporalDiTBlock(
                 hidden_size=hidden_size,
                 num_heads=num_heads,
+                time_emb_dim=hidden_size,
                 mlp_ratio=mlp_ratio,
                 dropout=dropout,
                 use_cross_attention=use_cross_attention,
-                context_dim=context_dim
+                context_dim=context_dim,
+                use_adain=True
             ) for _ in range(depth)
         ])
         
@@ -1125,18 +1972,27 @@ class SpatioTemporalTransformer(nn.Module):
         # 计算时间步嵌入
         t_emb = self.time_embed(timesteps)
         
-        # 这里简化处理：将时间步嵌入广播到每个位置
-        # 实际实现中应该更巧妙地融合
-        x = x + t_emb.unsqueeze(1)
+        # 将3D序列形式转换为5D以适应SpatioTemporalDiTBlock
+        # (batch_size, num_patches, hidden_size) ->
+        # (batch_size, num_patches_frames, num_patches_height, num_patches_width, hidden_size)
+        batch_size = x.shape[0]
+        x_5d = x.view(
+            batch_size,
+            self.num_patches_frames,
+            self.num_patches_height,
+            self.num_patches_width,
+            self.hidden_size
+        )
         
         # 通过Transformer块
+        # 关键改进：时间步嵌入通过AdaIN/FiLM深度融合到特征图中，而不是简单相加
         for block in self.blocks:
-            # 注意：这里需要将x转换为5D张量以适应SpatioTemporalDiTBlock
-            # 简化实现：直接使用原始的DiTBlock
-            # 实际的时空注意力需要更复杂的处理
-            pass
+            x_5d = block(x_5d, t_emb, context)
         
-        # 简化版本：使用线性变换
+        # 转换回3D序列形式
+        x = x_5d.view(batch_size, -1, self.hidden_size)
+        
+        # 最终LayerNorm
         x = self.final_norm(x)
         x = self.head(x)
         
