@@ -3,6 +3,10 @@
 
 该模块包含：
 1. 模型架构 (models.py) - Generator, Discriminator, AdaINGenerator, VGG19Features
+   - ConditionalUNetGenerator: 条件U-Net（AdaIN嵌入解码器）
+   - AdaINDecoderBlock: 带有AdaIN的反卷积块
+   - StyleEncoder: 风格编码器
+   - AdaptiveStyleGenerator: 自适应风格生成器
 2. 损失函数 (losses.py) - GANLoss, PerceptualLoss, StyleLoss等
 3. 数据处理 (dataset.py) - 数据集类、图像变换
 4. 训练器 (trainer.py) - 模型训练逻辑
@@ -25,7 +29,11 @@ try:
         VGG19Features,
         AdaIN,
         ConvBlock,
-        ResidualBlock
+        ResidualBlock,
+        AdaINDecoderBlock,
+        StyleEncoder,
+        ConditionalUNetGenerator,
+        AdaptiveStyleGenerator
     )
     
     from deep_learning.losses import (
@@ -48,7 +56,9 @@ try:
     
     from deep_learning.trainer import (
         Trainer,
-        AdaINTrainer
+        AdaINTrainer,
+        ConditionalUNetTrainer,
+        train_conditional_unet
     )
     
     from deep_learning.inference import (
@@ -82,6 +92,10 @@ except ImportError as e:
     AdaIN = None
     ConvBlock = None
     ResidualBlock = None
+    AdaINDecoderBlock = None
+    StyleEncoder = None
+    ConditionalUNetGenerator = None
+    AdaptiveStyleGenerator = None
     
     GANLoss = None
     PerceptualLoss = None
@@ -99,6 +113,8 @@ except ImportError as e:
     
     Trainer = None
     AdaINTrainer = None
+    ConditionalUNetTrainer = None
+    train_conditional_unet = None
     
     DeepLearningInferenceEngine = None
     InferenceResult = None
@@ -129,6 +145,10 @@ if TORCH_AVAILABLE:
         'AdaIN',
         'ConvBlock',
         'ResidualBlock',
+        'AdaINDecoderBlock',
+        'StyleEncoder',
+        'ConditionalUNetGenerator',
+        'AdaptiveStyleGenerator',
         # Losses
         'GANLoss',
         'PerceptualLoss',
@@ -146,6 +166,8 @@ if TORCH_AVAILABLE:
         # Training
         'Trainer',
         'AdaINTrainer',
+        'ConditionalUNetTrainer',
+        'train_conditional_unet',
         # Inference
         'DeepLearningInferenceEngine',
         'InferenceResult',
