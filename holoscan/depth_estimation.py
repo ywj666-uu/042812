@@ -831,6 +831,7 @@ class SimpleDepthEstimator:
                  image: np.ndarray,
                  min_depth: float = 0.1,
                  max_depth: float = 10.0,
+                 smooth_sigma: float = 0.0,
                  method: str = 'gradient') -> DepthMap:
         """
         估计深度（简化版本）
@@ -839,6 +840,7 @@ class SimpleDepthEstimator:
             image: 输入图像 (H, W, 3)
             min_depth: 最小深度
             max_depth: 最大深度
+            smooth_sigma: 平滑 sigma（用于 API 兼容性，简化版本忽略）
             method: 估计方法
         
         Returns:
@@ -917,6 +919,8 @@ class SimpleDepthEstimator:
                        images: List[np.ndarray],
                        min_depth: float = 0.1,
                        max_depth: float = 10.0,
+                       smooth_sigma: float = 0.0,
+                       temporal_smooth: bool = True,
                        method: str = 'gradient') -> List[DepthMap]:
         """
         估计视频序列的深度
@@ -925,12 +929,14 @@ class SimpleDepthEstimator:
             images: 图像列表
             min_depth: 最小深度
             max_depth: 最大深度
+            smooth_sigma: 平滑 sigma（用于 API 兼容性，简化版本忽略）
+            temporal_smooth: 是否时间平滑（用于 API 兼容性，简化版本忽略）
             method: 估计方法
         
         Returns:
             深度图列表
         """
-        return [self.estimate(img, min_depth, max_depth, method) for img in images]
+        return [self.estimate(img, min_depth, max_depth, smooth_sigma, method) for img in images]
 
 
 # =========================================================================

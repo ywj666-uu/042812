@@ -66,11 +66,11 @@ try:
         create_holoscan_engine,
     )
     
-    print("✓ HoloScan 模块加载完成（PyTorch 可用）")
+    print("[OK] HoloScan 模块加载完成（PyTorch 可用）")
     
 except ImportError as e:
     TORCH_AVAILABLE = False
-    print(f"⚠  PyTorch 相关组件不可用: {e}")
+    print(f"[WARN] PyTorch 相关组件不可用: {e}")
     print("  提示: 可以运行 'pip install torch torchvision' 安装 PyTorch")
     
     # 设置占位符
