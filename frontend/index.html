@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>梦境重构器 - Dream Reconstructor</title>
+    <link rel="stylesheet" href="css/style.css">
+    <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@300;400;500;700&display=swap" rel="stylesheet">
+</head>
+<body>
+    <div class="loading-overlay" id="loadingOverlay">
+        <div class="loading-content">
+            <div class="loading-spinner"></div>
+            <h2>梦境重构器启动中...</h2>
+            <p>正在初始化神经网络模型，请稍候...</p>
+        </div>
+    </div>
+
+    <div class="container">
+        <header class="header">
+            <h1 class="title">
+                <span class="icon">🌙</span>
+                梦境重构器
+                <span class="subtitle">Dream Reconstructor</span>
+            </h1>
+            <p class="description">
+                在画布上绘制抽象涂鸦，让AI为你重构出逼真的自然风景
+            </p>
+        </header>
+
+        <main class="main-content">
+            <div class="workspace">
+                <!-- 左侧：涂鸦区域 -->
+                <div class="sketch-panel">
+                    <div class="panel-header">
+                        <h3>涂鸦画布</h3>
+                        <div class="panel-actions">
+                            <button id="clearBtn" class="btn btn-secondary" title="清空画布">
+                                <span class="btn-icon">🗑️</span>
+                                清空
+                            </button>
+                            <button id="sampleBtn" class="btn btn-secondary" title="示例涂鸦">
+                                <span class="btn-icon">📋</span>
+                                示例
+                            </button>
+                        </div>
+                    </div>
+                    
+                    <div class="canvas-container">
+                        <canvas id="sketchCanvas" class="sketch-canvas"></canvas>
+                        <canvas id="tempCanvas" class="temp-canvas" style="display: none;"></canvas>
+                    </div>
+
+                    <!-- 画笔工具 -->
+                    <div class="toolbox">
+                        <div class="tool-group">
+                            <label class="tool-label">画笔颜色</label>
+                            <div class="color-palette">
+                                <input type="color" id="colorPicker" value="#000000" class="color-input">
+                                <div class="color-presets">
+                                    <button class="color-preset active" data-color="#000000" style="background-color: #000000;" title="黑色"></button>
+                                    <button class="color-preset" data-color="#FF0000" style="background-color: #FF0000;" title="红色"></button>
+                                    <button class="color-preset" data-color="#00FF00" style="background-color: #00FF00;" title="绿色"></button>
+                                    <button class="color-preset" data-color="#0000FF" style="background-color: #0000FF;" title="蓝色"></button>
+                                    <button class="color-preset" data-color="#FFFFFF" style="background-color: #FFFFFF; border: 1px solid #ccc;" title="白色"></button>
+                                    <button class="color-preset" data-color="#8B4513" style="background-color: #8B4513;" title="棕色"></button>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="tool-group">
+                            <label class="tool-label">画笔大小: <span id="brushSizeValue">10</span>px</label>
+                            <input type="range" id="brushSize" min="1" max="50" value="10" class="size-slider">
+                        </div>
+
+                        <div class="tool-group">
+                            <label class="tool-label">画笔类型</label>
+                            <div class="brush-types">
+                                <button class="brush-type active" data-type="brush" title="画笔">
+                                    <span class="brush-icon">✏️</span>
+                                    画笔
+                                </button>
+                                <button class="brush-type" data-type="eraser" title="橡皮擦">
+                                    <span class="brush-icon">🧽</span>
+                                    橡皮
+                                </button>
+                                <button class="brush-type" data-type="fill" title="填充">
+                                    <span class="brush-icon">🪣</span>
+                                    填充
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- 中间：控制面板 -->
+                <div class="control-panel">
+                    <div class="panel-header">
+                        <h3>风格控制</h3>
+                    </div>
+
+                    <!-- 风格滑块 -->
+                    <div class="style-control">
+                        <div class="style-labels">
+                            <span class="style-label-left">🌍 现实风格</span>
+                            <span class="style-label-right">🎨 艺术风格</span>
+                        </div>
+                        <div class="slider-container">
+                            <input type="range" id="styleSlider" min="0" max="100" value="50" class="style-slider">
+                            <div class="slider-track">
+                                <div class="slider-fill" id="sliderFill"></div>
+                            </div>
+                            <div class="slider-thumb" id="sliderThumb"></div>
+                        </div>
+                        <div class="style-value">
+                            当前风格: <span id="styleValue">50%</span>
+                        </div>
+                        <p class="style-hint">
+                            向左滑动生成更真实的风景，向右滑动生成更艺术化的效果
+                        </p>
+                    </div>
+
+                    <!-- 场景选择 -->
+                    <div class="scene-control">
+                        <label class="tool-label">场景类型</label>
+                        <div class="scene-options" id="sceneOptions">
+                            <!-- 由JavaScript动态生成 -->
+                        </div>
+                    </div>
+
+                    <!-- 转换按钮 -->
+                    <div class="action-buttons">
+                        <button id="transformBtn" class="btn btn-primary btn-large">
+                            <span class="btn-icon">✨</span>
+                            重构梦境
+                        </button>
+                        <div class="auto-transform">
+                            <label class="toggle-label">
+                                <input type="checkbox" id="autoTransform">
+                                <span class="toggle-slider"></span>
+                                实时转换
+                            </label>
+                        </div>
+                    </div>
+
+                    <!-- 转换状态 -->
+                    <div class="transform-status" id="transformStatus" style="display: none;">
+                        <div class="status-spinner"></div>
+                        <span class="status-text">正在重构梦境...</span>
+                    </div>
+                </div>
+
+                <!-- 右侧：结果区域 -->
+                <div class="result-panel">
+                    <div class="panel-header">
+                        <h3>重构结果</h3>
+                        <div class="panel-actions">
+                            <button id="downloadBtn" class="btn btn-secondary" title="下载图片" disabled>
+                                <span class="btn-icon">💾</span>
+                                下载
+                            </button>
+                            <button id="compareBtn" class="btn btn-secondary" title="对比原图" disabled>
+                                <span class="btn-icon">🔄</span>
+                                对比
+                            </button>
+                        </div>
+                    </div>
+
+                    <div class="result-container">
+                        <!-- 初始状态 -->
+                        <div class="result-placeholder" id="resultPlaceholder">
+                            <div class="placeholder-icon">🖼️</div>
+                            <p>在左侧画布上绘制涂鸦</p>
+                            <p>然后点击"重构梦境"按钮</p>
+                        </div>
+
+                        <!-- 结果图像 -->
+                        <div class="result-image-container" id="resultImageContainer" style="display: none;">
+                            <img id="resultImage" class="result-image" alt="重构结果">
+                            <div class="result-overlay" id="resultOverlay" style="display: none;">
+                                <img id="sketchOverlay" class="result-image" alt="涂鸦原图">
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- 结果信息 -->
+                    <div class="result-info" id="resultInfo" style="display: none;">
+                        <div class="info-item">
+                            <span class="info-label">检测场景:</span>
+                            <span class="info-value" id="detectedScene">-</span>
+                        </div>
+                        <div class="info-item">
+                            <span class="info-label">主导颜色:</span>
+                            <span class="info-value" id="dominantColor">-</span>
+                        </div>
+                        <div class="info-item">
+                            <span class="info-label">线条密度:</span>
+                            <span class="info-value" id="lineDensity">-</span>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </main>
+
+        <!-- 历史记录 -->
+        <section class="history-section" id="historySection" style="display: none;">
+            <div class="panel-header">
+                <h3>历史记录</h3>
+                <button id="clearHistoryBtn" class="btn btn-secondary btn-small">
+                    清空历史
+                </button>
+            </div>
+            <div class="history-grid" id="historyGrid">
+                <!-- 历史记录项 -->
+            </div>
+        </section>
+
+        <footer class="footer">
+            <p>🌙 梦境重构器 - 基于生成对抗网络的智能图像转换系统</p>
+            <p class="footer-note">提示：绘制简单的线条或色块，AI会根据您的模糊意图重构出逼真的风景</p>
+        </footer>
+    </div>
+
+    <!-- 提示消息 -->
+    <div class="toast-container" id="toastContainer"></div>
+
+    <script src="js/app.js"></script>
+</body>
+</html>
